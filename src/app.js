@@ -80,6 +80,7 @@
       tplan: Array.isArray(r.tidplan) ? r.tidplan : ("tidplan" in r ? [] : undefined),
       pay: r.betalplan || ("betalplan" in r ? null : undefined),
       ata: Array.isArray(r.ata) ? r.ata : ("ata" in r ? [] : undefined),
+      dok: Array.isArray(r.dok) ? r.dok : ("dok" in r ? [] : undefined),
       kalk: "kalk_h" in r ? (r.kalk_h === null || r.kalk_h === undefined ? null : Number(r.kalk_h)) : undefined
     };
   }
@@ -94,6 +95,7 @@
     if (c.tplan !== undefined) r.tidplan = c.tplan;
     if (c.pay !== undefined) r.betalplan = c.pay;
     if (c.ata !== undefined) r.ata = c.ata;
+    if (c.dok !== undefined) r.dok = c.dok;
     if (c.kalk !== undefined) r.kalk_h = c.kalk;
     return r;
   }
@@ -425,6 +427,7 @@
     if (/tidplan|betalplan/i.test(m) && /column|schema cache/i.test(m)) return "Databasen saknar kolumnerna för tidplan och betalplan. Kör migreringen i Supabase (se README) och försök igen.";
     if (/kalk_h/i.test(m) && /column|schema cache/i.test(m)) return "Databasen saknar kolumnen för kalkylerade timmar. Kör migreringen för kalkylerade timmar i Supabase (se README) och försök igen.";
     if (/['"\s.]ata['"\s.]/i.test(m) && /column|schema cache/i.test(m)) return "Databasen saknar kolumnen för ÄTA. Kör migreringen för ÄTA i Supabase (se README) och försök igen.";
+    if (/['"\s.]dok['"\s.]/i.test(m) && /column|schema cache/i.test(m)) return "Databasen saknar kolumnen för dokumentpaket. Kör migreringen för dokumentpaket i Supabase (se README) och försök igen.";
     if (/my_tasks/i.test(m) && /relation|schema cache|does not exist|find the table/i.test(m)) return "Mina uppgifter saknas i databasen. Kör migreringen för Mina uppgifter i Supabase (se README).";
     if (/plan_(techs|other|bookings)/i.test(m) && /relation|schema cache|does not exist|find the table/i.test(m)) return "Planeringen saknas i databasen. Kör migreringen för teknikerplanering i Supabase (se README).";
     if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return "Ingen kontakt med servern. Kontrollera nätverket och försök igen.";
@@ -456,6 +459,57 @@
       items: items, retDate: dateStr(v.retDate), retPaid: v.retPaid === true, ata: v.ata === true
     };
   }
+
+  /* ---------- Dokumentpaket (brandlarm, SBF 110:8) ---------- */
+  var DOK_STAT = [["ej", "Ej påbörjad"], ["pagar", "Pågår"], ["klar", "Klar"], ["signerad", "Signerad / överlämnad"], ["na", "Ej aktuell"]];
+  var DOK_DONE = ["klar", "signerad"];
+  var DOK_GROUPS = [["proj", "Projektering och slutdokumentation"], ["kontroll", "Kontroll och kvalitetssäkring"], ["prov", "Provning"], ["drift", "Överlämning och drift"], ["egen", "Egna dokument"]];
+  // Mallen följer dokumentpaketet för SBF 110:8. std = ingår i standardpaketet.
+  var DOK_TEMPLATE = [
+    ["anlaggarintyg", "proj", "Anläggarintyg brandlarmanläggning", true],
+    ["materialspec", "proj", "Materialspecifikation och sektionsförteckning", true],
+    ["utfspec", "proj", "Utförandespecifikation brandlarm", true],
+    ["funktionsbesk", "proj", "Funktionsbeskrivning", true],
+    ["larmsignaler", "proj", "Larmsignaler", true],
+    ["avvikelser", "proj", "Avvikelser mot SBF 110", true],
+    ["gransdragning", "proj", "Gränsdragningslista", false],
+    ["fardigstallande", "kontroll", "Checklista färdigställandekontroll (SBF 110:8)", true],
+    ["kvalitet", "kontroll", "Kontroll och kvalitetssäkring", true],
+    ["fardig-utokning", "kontroll", "Färdigställandekontroll vid mindre utökning", false],
+    ["overlamning-utokning", "kontroll", "Överlämning och kvalitetssäkring vid mindre utökning", false],
+    ["prov-larmadress", "prov", "Provningsprotokoll larmadresser (detektorer och larmknappar)", true],
+    ["prov-larmdon", "prov", "Provningsprotokoll larmdon (ljudnivåer)", true],
+    ["prov-styrningar", "prov", "Provningsprotokoll styrningar", true],
+    ["prov-larmsignaler", "prov", "Provningsprotokoll larmsignaler", true],
+    ["prov-funktioner", "prov", "Provningsprotokoll funktioner", true],
+    ["prov-autodorr", "prov", "Provningsprotokoll automatiska dörrar", false],
+    ["prov-aspirerande", "prov", "Provningsprotokoll aspirerande rökdetektorer", false],
+    ["utbildning", "drift", "Handhavandeutbildning anläggningsskötare", true],
+    ["objektinstruktion", "drift", "Objektinstruktion", true],
+    ["anlagginfo", "drift", "Övrig anläggningsinformation", false],
+    ["servicerapport", "drift", "Servicerapport brandlarm", false]
+  ];
+  function dokUrl(v) { return typeof v === "string" && /^https?:\/\/\S+$/i.test(v.trim()) ? v.trim().slice(0, 500) : ""; }
+  function cleanDok(v) {
+    if (!Array.isArray(v)) return [];
+    return v.slice(0, 200).filter(function (o) { return o && typeof o === "object" && str(o.name, 200).trim(); }).map(function (o) {
+      return {
+        id: idOk(o.id) ? o.id : newId("k-"), key: str(o.key, 60), group: pickOf(DOK_GROUPS, o.group, "egen"), name: str(o.name, 200).trim(),
+        status: pickOf(DOK_STAT, o.status, "ej"), by: str(o.by, 100), date: dateStr(o.date), link: dokUrl(o.link), note: str(o.note, 500)
+      };
+    });
+  }
+  function dokTotals(list) {
+    var t = { n: 0, done: 0, sign: 0, na: 0 };
+    (list || []).forEach(function (d) {
+      if (d.status === "na") { t.na++; return; }
+      t.n++;
+      if (DOK_DONE.indexOf(d.status) >= 0) t.done++;
+      if (d.status === "signerad") t.sign++;
+    });
+    return t;
+  }
+  function dokFromTemplate(row) { return { id: newId("k-"), key: row[0], group: row[1], name: row[2], status: "ej", by: "", date: "", link: "", note: "" }; }
 
   /* ---------- ÄTA ---------- */
   var ATA_TYPES = [["ata", "ÄTA"], ["avv", "Avvikelse"], ["fraga", "Fråga/Svar"]];
@@ -561,6 +615,10 @@
     if (c.ata && c.ata.length) {
       var at = ataTotals(c.ata);
       h += vrow("ÄTA", esc(at.n + " poster, " + at.open + " öppna, godkänt " + fmtSigned(at.accOre) + " exkl. moms") + (at.late ? ' <span class="missing">Svar försenat: ' + at.late + "</span>" : ""));
+    }
+    if (c.dok && c.dok.length) {
+      var dt = dokTotals(c.dok);
+      h += vrow("Dokument", esc(dt.done + " av " + dt.n + " klara" + (dt.sign ? ", " + dt.sign + " signerade" : "")) + "<br>" + bar(dt.n ? dt.done / dt.n * 100 : 0));
     }
     h += '<div class="vrow" id="vplan" hidden><b>Planerad</b><div id="vplan-body"></div></div>';
     h += vrow("Senast ändrad", c.updated ? esc(fmtStamp(c.updated)) : "");
@@ -816,6 +874,77 @@
     } catch (err) { vmsg(friendly(err), true); if (err && err.conflict) reload(); }
   }
 
+  /* Dokumentpaket */
+  var vDok = [];
+  function openDok() {
+    var c = findCard(viewId); if (!c) return;
+    setVMode("dok"); vDirty = false; vWarned = false;
+    vDok = cleanDok(c.dok || []);
+    renderDok();
+  }
+  function dokOptions(list, val) { return list.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === val ? " selected" : "") + ">" + esc(o[1]) + "</option>"; }).join(""); }
+  function dokRow(d, i, ed) {
+    var dis = ed ? "" : " disabled";
+    return '<tr class="' + (d.status === "na" ? "dn-na" : "") + '" data-drow="' + i + '">' +
+      '<td class="dn">' + (ed && d.group === "egen" ? '<input type="text" maxlength="200" data-df="name" data-i="' + i + '" value="' + esc(d.name) + '" aria-label="Dokument">' : esc(d.name)) + "</td>" +
+      '<td><select data-df="status" data-i="' + i + '"' + dis + ' aria-label="Status">' + dokOptions(DOK_STAT, d.status) + "</select></td>" +
+      '<td><input type="text" maxlength="100" data-df="by" data-i="' + i + '" value="' + esc(d.by) + '"' + dis + ' aria-label="Ansvarig"></td>' +
+      '<td><input type="date" data-df="date" data-i="' + i + '" value="' + esc(d.date) + '"' + dis + ' aria-label="Datum"></td>' +
+      "<td>" + (ed ? '<input type="text" inputmode="url" maxlength="500" data-df="link" data-i="' + i + '" value="' + esc(d.link) + '" placeholder="https://" aria-label="Länk">' : "") +
+        (d.link ? '<a class="dlink" href="' + esc(d.link) + '" target="_blank" rel="noopener noreferrer">Öppna</a>' : "") + "</td>" +
+      '<td><input type="text" maxlength="500" data-df="note" data-i="' + i + '" value="' + esc(d.note) + '"' + dis + ' aria-label="Anteckning"></td>' +
+      "<td>" + (ed ? '<button type="button" class="del" data-ddel="' + i + '">Ta bort</button>' : "") + "</td></tr>";
+  }
+  function dokProgress() {
+    var t = dokTotals(vDok);
+    return t.n ? '<div class="dprog">' + bar(t.done / t.n * 100) + '<span class="hint" id="dprog-t">' + esc(t.done + " av " + t.n + " klara" + (t.sign ? ", " + t.sign + " signerade" : "") + (t.na ? ", " + t.na + " ej aktuella" : "")) + "</span></div>" : "";
+  }
+  function renderDok() {
+    var c = findCard(viewId), ed = canEdit(), body = "";
+    $("view-title").innerHTML = "Dokument <span class=\"client\">· " + esc(c.name) + "</span>";
+    DOK_GROUPS.forEach(function (g) {
+      var rows = "";
+      vDok.forEach(function (d, i) { if (d.group === g[0]) rows += dokRow(d, i, ed); });
+      if (rows) body += '<tr class="dg"><td colspan="7">' + esc(g[1]) + "</td></tr>" + rows;
+    });
+    var have = {}; vDok.forEach(function (d) { if (d.key) have[d.key] = 1; });
+    var extra = DOK_TEMPLATE.filter(function (r) { return !have[r[0]]; });
+    var h = '<div id="dprog-wrap">' + dokProgress() + "</div>";
+    if (!vDok.length) h += '<p class="hint">Inget dokumentpaket än.' + (ed ? " Lägg till standardpaketet för brandlarm (SBF 110:8) nedan." : "") + "</p>";
+    else h += '<div class="ptab-wrap"><table class="ptab dtab"><thead><tr><th>Dokument</th><th>Status</th><th>Ansvarig</th><th>Datum</th><th>Länk</th><th>Anteckning</th><th></th></tr></thead><tbody>' + body + "</tbody></table></div>";
+    if (ed) {
+      h += '<div class="dadd">' +
+        (extra.some(function (r) { return r[3]; }) ? '<button type="button" class="btn ghost" data-dstd="1">' + (vDok.length ? "Lägg till saknade i standardpaketet" : "Lägg till standardpaket brandlarm") + "</button>" : "") +
+        (extra.length ? '<select id="dok-tpl" aria-label="Lägg till från mall">' + '<option value="">Lägg till från mall …</option>' + extra.map(function (r) { return '<option value="' + esc(r[0]) + '">' + esc(r[2]) + "</option>"; }).join("") + "</select>" : "") +
+        '<button type="button" class="btn ghost" data-dnew="1">Eget dokument</button></div>';
+    }
+    h += '<div class="view-actions">' + (ed ? '<button type="button" class="btn" data-dsave="1">Spara</button>' : "") +
+      '<button type="button" class="btn ghost" data-back="1">Tillbaka</button><span class="vmsg" id="vmsg" role="status"></span></div>';
+    $("view-body").innerHTML = h;
+  }
+  async function saveDok() {
+    var c = findCard(viewId); if (!c || !canEdit()) return;
+    var card = Object.assign({}, c, { dok: cleanDok(vDok) });
+    try {
+      var saved = await be.saveCard(card, c.rev);
+      replaceIn(state.cards, saved); vDok = cleanDok(saved.dok); vDirty = false; vWarned = false;
+      renderAll(); renderActivity(); renderDok(); vmsg("Sparat.");
+    } catch (err) { vmsg(friendly(err), true); if (err && err.conflict) reload(); }
+  }
+  function dokAdd(rows) {
+    rows.forEach(function (r) { if (vDok.length < 200) vDok.push(dokFromTemplate(r)); });
+    vDok.sort(function (a, b) {
+      var ga = DOK_GROUPS.map(function (g) { return g[0]; }), t = DOK_TEMPLATE.map(function (r) { return r[0]; });
+      return ga.indexOf(a.group) - ga.indexOf(b.group) || (t.indexOf(a.key) < 0 ? 999 : t.indexOf(a.key)) - (t.indexOf(b.key) < 0 ? 999 : t.indexOf(b.key));
+    });
+    touched(); renderDok();
+  }
+  function dokSet(t) {
+    var i = +t.getAttribute("data-i"), k = t.getAttribute("data-df"), d = vDok[i]; if (!d) return;
+    d[k] = t.value; touched();
+    if (k === "status") { var tr = t.closest("tr"); if (tr) tr.className = d.status === "na" ? "dn-na" : ""; $("dprog-wrap").innerHTML = dokProgress(); }
+  }
+
   /* ÄTA */
   var vAta = [], vAtaCur = null, vAtaDelArmed = false;
   var ATA_DIR = [["add", "Tillkommande"], ["sub", "Avgående"]];
@@ -1023,10 +1152,14 @@
   $("view-edit").addEventListener("click", function () { var id = viewId; closeNow(); if (id) openEdit(id); });
   $("view-body").addEventListener("change", function (e) {
     if (e.target.id === "view-move" && viewId) moveCard(viewId, e.target.value);
+    if (e.target.id === "dok-tpl" && viewMode === "dok" && e.target.value) {
+      var key = e.target.value; dokAdd(DOK_TEMPLATE.filter(function (r) { return r[0] === key; }));
+    }
   });
   $("view-tid").addEventListener("click", openTid);
   $("view-pay").addEventListener("click", openPay);
   $("view-ata").addEventListener("click", openAta);
+  $("view-dok").addEventListener("click", openDok);
   $("view-share").addEventListener("click", openShare);
   $("view-body").addEventListener("change", function (e) {
     var u = e.target.getAttribute && e.target.getAttribute("data-shuser");
@@ -1045,6 +1178,14 @@
     if (t.hasAttribute("data-back")) backToView();
     else if (t.hasAttribute("data-anew")) newAtaItem();
     else if (t.hasAttribute("data-asave")) saveAtaItem();
+    else if (t.hasAttribute("data-dsave")) saveDok();
+    else if (t.hasAttribute("data-dstd")) { var hv = {}; vDok.forEach(function (d) { if (d.key) hv[d.key] = 1; }); dokAdd(DOK_TEMPLATE.filter(function (r) { return r[3] && !hv[r[0]]; })); }
+    else if (t.hasAttribute("data-dnew")) {
+      if (vDok.length >= 200) return;
+      vDok.push({ id: newId("k-"), key: "", group: "egen", name: "Nytt dokument", status: "ej", by: "", date: "", link: "", note: "" }); touched(); renderDok();
+      var ni = viewDlg.querySelectorAll('tr[data-drow] [data-df="name"]'); if (ni.length) { ni[ni.length - 1].focus(); ni[ni.length - 1].select(); }
+    }
+    else if (t.hasAttribute("data-ddel")) { vDok.splice(+t.getAttribute("data-ddel"), 1); touched(); renderDok(); }
     else if (t.hasAttribute("data-aback")) leave(function () { vAtaCur = null; renderAta(); });
     else if (t.hasAttribute("data-aprint-one")) ataPrint(false);
     else if (t.hasAttribute("data-aprint-all")) ataPrint(true);
@@ -1070,6 +1211,7 @@
   $("view-body").addEventListener("input", function (e) {
     var t = e.target, i = +t.getAttribute("data-i"), k;
     if (t.hasAttribute("data-af")) { ataSet(t); return; }
+    if (t.hasAttribute("data-df")) { dokSet(t); return; }
     if ((k = t.getAttribute("data-tf"))) {
       if (!vTid[i]) return;
       vTid[i][k] = k === "done" ? t.checked : t.value;
@@ -1368,7 +1510,7 @@
   }
 
   var FIELDS = { col: "status", name: "namn", client: "kund", tags: "taggar", chip_text: "markering", chip_cls: "markering", lage: "läge", next: "nästa steg",
-    notes: "anteckningar", start_date: "start", end_date: "slutbesiktning", tech: "tekniker", tidplan: "tidplan", betalplan: "betalplan", ata: "ÄTA", kalk_h: "kalkylerade timmar", done: "klar", body: "text", project: "projekt", pos: "" };
+    notes: "anteckningar", start_date: "start", end_date: "slutbesiktning", tech: "tekniker", tidplan: "tidplan", betalplan: "betalplan", ata: "ÄTA", dok: "dokumentpaket", kalk_h: "kalkylerade timmar", done: "klar", body: "text", project: "projekt", pos: "" };
   function colName(id) { var c = COLS.filter(function (k) { return k.id === id; })[0]; return c ? c.t : id; }
   function actText(a) {
     var what = a.entity === "doc" ? "dokumentationsraden " : "kortet ", t = a.title || a.entity_id;
@@ -1640,7 +1782,7 @@
       notes: $("f-notes").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean),
       start: dateStr($("f-start").value), end: dateStr($("f-end").value),
       tech: $("f-tech").value.trim(), deleted: false,
-      tplan: existing ? existing.tplan : undefined, pay: existing ? existing.pay : undefined, ata: existing ? existing.ata : undefined,
+      tplan: existing ? existing.tplan : undefined, pay: existing ? existing.pay : undefined, ata: existing ? existing.ata : undefined, dok: existing ? existing.dok : undefined,
       kalk: kalkIn(existing)
     };
     var btn = $("f-submit"); btn.disabled = true;
@@ -1858,7 +2000,7 @@
   function exportJson() {
     return JSON.stringify({
       app: "projekttavla", version: 2, exported: new Date().toISOString(),
-      cards: state.cards.map(function (c) { return { id: c.id, col: c.col, pos: c.pos, name: c.name, client: c.client, tags: c.tags, chip: c.chip, lage: c.lage, next: c.next, notes: c.notes, start: c.start, end: c.end, tech: c.tech, deleted: c.deleted, tplan: c.tplan || [], pay: c.pay || null, ata: c.ata || [], kalk: c.kalk === undefined ? null : c.kalk }; }),
+      cards: state.cards.map(function (c) { return { id: c.id, col: c.col, pos: c.pos, name: c.name, client: c.client, tags: c.tags, chip: c.chip, lage: c.lage, next: c.next, notes: c.notes, start: c.start, end: c.end, tech: c.tech, deleted: c.deleted, tplan: c.tplan || [], pay: c.pay || null, ata: c.ata || [], dok: c.dok || [], kalk: c.kalk === undefined ? null : c.kalk }; }),
       docs: state.docs.map(function (d) { return { id: d.id, project: d.project, body: d.body, done: d.done, pos: d.pos, deleted: d.deleted }; })
     }, null, 2);
   }
@@ -1894,6 +2036,7 @@
         tech: str(c.tech, 100), deleted: c.deleted === true,
         tplan: "tplan" in c ? cleanTplan(c.tplan) : undefined, pay: "pay" in c ? cleanPay(c.pay) : undefined,
         ata: "ata" in c ? cleanAta(c.ata) : undefined,
+        dok: "dok" in c ? cleanDok(c.dok) : undefined,
         kalk: "kalk" in c ? (c.kalk === null || c.kalk === undefined || c.kalk === "" ? null : r2(clamp(num(c.kalk), 0, 100000))) : undefined
       });
     });
